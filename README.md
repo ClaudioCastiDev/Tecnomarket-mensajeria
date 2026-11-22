@@ -131,6 +131,7 @@ Pruebas funcionales verificadas sobre el sistema desplegado:
 | El ticket se genera aunque el descuento de stock falle. | Patrón Saga con evento de compensación. |
 | Credenciales en archivos de entorno de la instancia. | AWS Secrets Manager o Parameter Store. |
 
-## Autor
+## Autores
 
 Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastillo-)
+Santiago Lopez
