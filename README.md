@@ -1,130 +1,136 @@
-# Tecnomarket – Mensajería (RabbitMQ)
+# TecnoMarket · Microservicio de mensajería
 
-Microservicio de mensajería de Tecnomarket (Evaluación Parcial N° 3, DSY1107 Desarrollo Cloud Native I).
-Reúne tres cosas:
+Microservicio de mensajería de **TecnoMarket**, una tienda en línea de productos tecnológicos construida con arquitectura de microservicios en AWS. Tiene dos responsabilidades: **consumir los eventos de pedidos** para generar el ticket y la notificación, y **administrar la topología de RabbitMQ** (colas, exchanges y bindings) mediante una API REST protegida.
 
-1. **Clúster RabbitMQ de 2 nodos** con `docker-compose`.
-2. **Administrador REST de RabbitMQ**: crea y elimina colas, exchanges y bindings (solo grupo `admin` de Cognito).
-3. **Consumidores** de los dominios *ticket* y *notificaciones*.
+Proyecto académico · Desarrollo Cloud Native I (Duoc UC).
 
-Los otros repos: `Tecnomarket-backend` (pedidos, productor), `Tecnomarket-productos` (consumidor de stock) y `Tecnomarket-frontend`.
+## Repositorios del proyecto
 
-## Arquitectura de mensajería
+| Componente | Repositorio |
+| --- | --- |
+| Pedidos | [Tecnomarket-backend](https://github.com/ClaudioCastiDev/Tecnomarket-backend) |
+| Productos y stock | [Tecnomarket-productos](https://github.com/ClaudioCastiDev/Tecnomarket-productos) |
+| **Mensajería y administración de RabbitMQ** (este repositorio) | [Tecnomarket-mensajeria](https://github.com/ClaudioCastiDev/Tecnomarket-mensajeria) |
+| Frontend (Angular) | [Tecnomarket-frontend](https://github.com/ClaudioCastiDev/Tecnomarket-frontend) |
 
+## Qué hace este servicio
+
+1. **Consumidor de `q.ticket`:** genera el ticket de un pedido.
+2. **Consumidor de `q.notificaciones`:** genera la notificación a partir de los eventos de pedidos y productos.
+3. **API de administración de RabbitMQ:** crea y elimina colas, exchanges y bindings. Solo accesible para el grupo `admin`.
+
+No requiere base de datos propia.
+
+## Topología de mensajería
+
+```mermaid
+flowchart LR
+    PED["Pedidos"] -- "pedido.stock" --> EXD["tecnomarket.pedidos.direct"]
+    PED -- "pedido.ticket" --> EXD
+    PED -- "pedido.#" --> EXT["tecnomarket.eventos.topic"]
+    EXD --> QS["q.stock"]
+    EXD --> QT["q.ticket"]
+    EXT --> QN["q.notificaciones"]
+    QS --> PROD["Productos: descuenta stock"]
+    QT --> MSG["Mensajería: genera ticket"]
+    QN --> MSG2["Mensajería: notificación"]
+    QS -. "rechazo" .-> DLX["tecnomarket.dlx"]
+    QT -. "rechazo" .-> DLX
+    QN -. "rechazo" .-> DLX
+    DLX --> DLQ["Una DLQ por cola (*.dlq)"]
 ```
-                       ┌─ tecnomarket.pedidos.direct ─┬─► q.stock ───────► productos
-pedidos ──pedido.*─────┤                              └─► q.ticket ──────► mensajeria
-                       └─ tecnomarket.eventos.topic ───► q.notificaciones ► mensajeria
 
-Cada cola tiene DLQ vía tecnomarket.dlx:  q.stock.dlq · q.ticket.dlq · q.notificaciones.dlq
-```
+| Exchange | Tipo | Routing key | Cola | Consumidor |
+| --- | --- | --- | --- | --- |
+| `tecnomarket.pedidos.direct` | direct | `pedido.stock` | `q.stock` | Productos: descuenta el stock |
+| `tecnomarket.pedidos.direct` | direct | `pedido.ticket` | `q.ticket` | Mensajería: genera el ticket |
+| `tecnomarket.eventos.topic` | topic | `pedido.#`, `producto.#` | `q.notificaciones` | Mensajería: notificación |
+| `tecnomarket.dlx` | direct | Nombre de la DLQ | Una DLQ por cola (`*.dlq`) | Revisión manual |
 
-| Exchange | Tipo | Cola | Clave de ruteo |
-|---|---|---|---|
-| `tecnomarket.pedidos.direct` | direct | `q.stock` | `pedido.stock` |
-| `tecnomarket.pedidos.direct` | direct | `q.ticket` | `pedido.ticket` |
-| `tecnomarket.eventos.topic` | topic | `q.notificaciones` | `pedido.#` y `producto.#` |
-| `tecnomarket.dlx` | direct | `*.dlq` | nombre de la propia DLQ |
+- El exchange **direct** entrega cada mensaje a una única cola según su routing key, lo que corresponde a tareas dirigidas (stock y ticket).
+- El exchange **topic** distribuye por patrón, de modo que un nuevo servicio puede suscribirse a `pedido.#` sin modificar el código de pedidos.
+- Cada cola principal declara su *dead letter exchange*, por lo que un mensaje rechazado termina en su DLQ.
 
-Todos los nombres están centralizados en `application.yml` (`tecnomarket.rabbit.*`) y se leen con `RabbitProperties`.
-La topología se declara en `RabbitTopologyConfig` (beans `Queue`, `Exchange` y `Binding`).
+Los nombres de exchanges, colas, DLQ y routing keys se definen solo en el bloque `tecnomarket.rabbit` del `application.yml` (con los mismos valores en los tres servicios) y se leen mediante clases de propiedades tipadas. Las colas, exchanges y bindings se declaran como beans en `RabbitTopologyConfig`.
 
-### Manejo de errores en los consumidores (ACK manual)
+## Consumidores
 
-Los dos consumidores usan `ConfirmacionManual`, así todos se comportan igual:
+Los consumidores usan `@RabbitListener` con **confirmación manual (ACK manual)** y `prefetch` 1. Los mensajes que no se pueden procesar terminan en la DLQ de su cola y quedan registrados en los logs.
 
-| Situación | Tipo | Acción |
-|---|---|---|
-| Procesado correctamente | — | `basicAck` |
-| JSON ilegible o datos inválidos | Negocio (no recuperable) | `basicNack(requeue=false)` → DLQ |
-| Cualquier otro error | Técnico (recuperable) | Hasta 3 reintentos (1 s, 2 s, 3 s) → luego DLQ |
+La política detallada de confirmación y reintentos (errores de negocio vs. técnicos, idempotencia y descuento atómico) está documentada en el repositorio de [productos](https://github.com/ClaudioCastiDev/Tecnomarket-productos).
 
-El reintento publica una copia en la misma cola con el encabezado `x-reintentos`
-incrementado y confirma el original. No se usa `basicNack(requeue=true)`, porque
-devuelve el mensaje de inmediato y sin contar intentos: si el error persiste se forma
-un bucle infinito.
+## API de administración
 
-Los consumidores reciben el mensaje crudo y convierten el JSON ellos mismos. Si Spring
-hiciera la conversión y fallara, con ACK manual el mensaje quedaría sin confirmar ni
-rechazar, bloqueado en la cola.
+Toda la lógica reside en `RabbitAdminService`; el controlador solo atiende HTTP. Los datos de entrada se validan con DTOs, y la **topología base del sistema está protegida contra eliminación**.
 
-Los rechazos se registran en el log y el mensaje queda en la DLQ para poder revisarlo.
+| Método | Ruta | Respuestas |
+| --- | --- | --- |
+| `POST` | `/api/queues` | 201 creada, 400 datos inválidos |
+| `GET` | `/api/queues/{name}` | 200 encontrada, 404 no existe |
+| `DELETE` | `/api/queues/{name}` | 204 eliminada, 404 no existe, 409 topología base |
+| `POST` | `/api/exchanges` | 201 creado, 400 datos inválidos |
+| `DELETE` | `/api/exchanges/{name}` | 204 eliminado, 409 topología base |
+| `POST` / `DELETE` | `/api/bindings` | 201 creado, 204 eliminado, 409 topología base |
 
-## Levantar RabbitMQ (clúster de 2 nodos)
+## Seguridad
+
+El servicio es un *resource server* OAuth 2.0 (Spring Security) que valida los tokens emitidos por Amazon Cognito. Como los access tokens de Cognito no incluyen el claim `aud`, se implementó un validador propio que verifica `client_id`, además del emisor, la firma (claves JWKS del user pool) y la vigencia.
+
+Todas las rutas `/api/**` de este servicio requieren pertenecer al grupo **`admin`** (rol `ADMIN`).
+
+- Sin token, o con token alterado o vencido → **401**.
+- Usuario autenticado sin el grupo `admin` → **403**.
+
+## Stack
+
+Java 17 · Spring Boot 4.1 · Spring Security (OAuth 2.0 Resource Server) · Spring AMQP · Maven
+
+## Ejecución local
+
+Requisitos: Java 17, un broker RabbitMQ y un user pool de Amazon Cognito para validar los tokens.
+
+Las credenciales de RabbitMQ se leen de variables de entorno (ver `src/main/resources/application.yml`).
 
 ```bash
-cp .env.example .env        # editar usuario, clave y cookie
-docker compose up -d
-docker exec rabbit1 rabbitmqctl cluster_status   # deben aparecer rabbit@rabbit1 y rabbit@rabbit2
+./mvnw spring-boot:run
 ```
 
-Consola web: http://localhost:15672 (nodo 1) y http://localhost:15673 (nodo 2).
-Opcional, para replicar las colas en ambos nodos (RabbitMQ 3.13):
+## Pruebas
 
 ```bash
-docker exec rabbit1 rabbitmqctl set_policy ha-all "^q[.]" '{"ha-mode":"all"}' --apply-to queues
-```
-
-## Ejecutar el microservicio
-
-```bash
-./mvnw spring-boot:run     # puerto 8083
 ./mvnw test
 ```
 
-Variables de entorno (ver `application.yml`):
+39 pruebas con JUnit 5 y Mockito. Cubren la lógica de `RabbitAdminService`, la validación de entradas, las reglas de seguridad y el comportamiento de los consumidores.
 
-| Variable | Descripción | Por defecto |
-|---|---|---|
-| `RABBIT_ADDRESSES` | Nodos del clúster | `localhost:5672,localhost:5673` |
-| `RABBIT_USER` / `RABBIT_PASS` | Credenciales de RabbitMQ | `guest` / `guest` |
-| `COGNITO_ISSUER_URI` / `COGNITO_CLIENT_ID` | User pool y app client de Cognito | los del proyecto |
+Resultado conjunto de los cuatro repositorios: 98 pruebas automatizadas, 0 fallos.
 
-## API del administrador
+Pruebas funcionales verificadas sobre el sistema desplegado:
 
-Requiere un access token de Cognito de un usuario del grupo **admin**. Errores en JSON: `{"status","error","message"}`.
+| Prueba | Resultado |
+| --- | --- |
+| Crear una cola desde el administrador | 201 |
+| Eliminar una cola de la topología base | 409 |
+| Usuario sin grupo `admin` usa el administrador | 403 |
+| Llamada sin token | 401 |
 
-| Método | Ruta | Descripción | Respuestas |
-|---|---|---|---|
-| POST | `/api/queues` | Crea una cola | 201, 400, 401, 403 |
-| GET | `/api/queues/{name}` | Mensajes y consumidores de la cola | 200, 404 |
-| DELETE | `/api/queues/{name}` | Elimina una cola | 204, 404, 409 |
-| POST | `/api/exchanges` | Crea un exchange (DIRECT, TOPIC o FANOUT) | 201, 400 |
-| DELETE | `/api/exchanges/{name}` | Elimina un exchange | 204, 409 |
-| POST | `/api/bindings` | Crea un binding cola ↔ exchange | 201, 400 |
-| DELETE | `/api/bindings` | Elimina un binding | 204, 409 |
+## Despliegue
 
-Las colas, exchanges y bindings de la topología base están protegidos: intentar eliminarlos responde **409**.
+- Se ejecuta en una instancia **Amazon EC2** como servicio de `systemd` (reinicio automático), junto a los servicios de pedidos y productos.
+- RabbitMQ funciona como **clúster de dos nodos** (`rabbit1` y `rabbit2`) con Docker Compose en la misma instancia. El puerto AMQP (5672) no se expone a internet.
+- Las rutas de administración se publican en **AWS API Gateway** (HTTP API) mediante 7 rutas hacia este servicio.
 
-Ejemplos de cuerpo:
+> El proyecto corre en AWS Academy Learner Lab, entorno que detiene los recursos al finalizar cada sesión, por lo que no hay una URL pública permanente. El clúster de RabbitMQ tarda alrededor de un minuto en estar disponible tras un reinicio.
 
-```json
-POST /api/queues      {"name":"q.prueba","durable":true,"autoDelete":false,"deadLetterExchange":"tecnomarket.dlx","deadLetterRoutingKey":"q.stock.dlq"}
-POST /api/exchanges   {"name":"ex.prueba","type":"TOPIC","durable":true}
-POST /api/bindings    {"queue":"q.prueba","exchange":"ex.prueba","routingKey":"prueba.#"}
-```
+## Limitaciones conocidas y mejoras propuestas
 
-Validaciones: el nombre es obligatorio, de hasta 200 caracteres, solo letras, números, `.`, `-` y `_`, y no puede empezar con `amq.`.
+| Limitación | Mejora propuesta |
+| --- | --- |
+| El autorizador JWT del API Gateway no estaba asociado a las 7 rutas del administrador; la respuesta 401 sin token provenía del propio servicio, no del gateway. La seguridad se mantiene porque el servicio valida el token. | Asociar el autorizador a esas rutas, volver a implementar la etapa y verificar que el gateway responda `Unauthorized`. |
+| Las colas son clásicas y residen en un solo nodo del clúster. | Migrar a *quorum queues*, replicadas entre nodos. |
+| El ticket se genera aunque el descuento de stock falle. | Patrón Saga con evento de compensación. |
+| Credenciales en archivos de entorno de la instancia. | AWS Secrets Manager o Parameter Store. |
 
-## Probar el flujo de DLQ
+## Autor
 
-1. En la consola de RabbitMQ: *Exchanges → tecnomarket.pedidos.direct → Publish message*.
-2. Routing key `pedido.ticket`, propiedad `content_type` = `application/json` y payload `{"pedidoId":1,"producto":"Teclado mecánico","cantidad":0}`.
-3. El ticket se rechaza (cantidad inválida) y `q.ticket.dlq` muestra 1 mensaje; el motivo queda en el log del servicio.
-
-## Estructura
-
-```
-config/          RabbitProperties, RabbitTopologyConfig, seguridad Cognito
-event/           PedidoCreadoEvent (contrato JSON compartido con pedidos)
-consumer/        ticket/TicketConsumer, notificaciones/NotificacionConsumer,
-                 support/ConfirmacionManual (ACK, DLQ y reintentos comunes)
-admin/           controller, service (RabbitAdminService), dto, error
-```
-
-## Despliegue en la nube
-
-1. En la máquina con Docker: copiar `docker-compose.yml`, `rabbitmq.conf` y `.env`, y ejecutar `docker compose up -d`.
-2. Abrir los puertos 5672-5673 (AMQP) solo hacia los microservicios, y 15672-15673 (consola) solo hacia la IP del equipo.
-3. Desplegar el `.jar` con `RABBIT_ADDRESSES`, `RABBIT_USER` y `RABBIT_PASS` como variables de entorno.
-4. En API Gateway, registrar `/api/queues/{proxy+}`, `/api/exchanges/{proxy+}` y `/api/bindings` hacia este servicio con el mismo authorizer de Cognito.
+Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastillo-)
