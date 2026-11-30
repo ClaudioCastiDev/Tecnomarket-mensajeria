@@ -11,6 +11,22 @@ spring:
         acknowledge-mode: manual        # ACK/NACK explícito en cada consumidor
         default-requeue-rejected: false # un rechazo va a la DLQ, no vuelve a la cola
         prefetch: 10
+  kafka:
+    # Los 3 brokers del clúster. Basta con que uno responda para descubrir a los demás.
+    bootstrap-servers: ${KAFKA_BOOTSTRAP_SERVERS:localhost:9092,localhost:9093,localhost:9094}
+    consumer:
+      # Se recibe el JSON como texto y se convierte en el listener (igual que con RabbitMQ):
+      # un JSON malformado no rompe el contenedor, llega como String y se envía al DLT.
+      key-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      value-deserializer: org.apache.kafka.common.serialization.StringDeserializer
+      # El grupo de analítica es nuevo: la primera vez lee el tópico desde el inicio (historial).
+      auto-offset-reset: earliest
+      # El offset lo confirma el contenedor después de procesar cada mensaje (ack-mode record).
+      enable-auto-commit: false
+    listener:
+      ack-mode: record
+      # 3 consumidores por tópico, uno por partición.
+      concurrency: 3
 
 server:
   port: 8083
@@ -54,3 +70,20 @@ tecnomarket:
     reintentos:
       maximo: 3
       espera-ms: 1000
+    # Kafka: los MISMOS nombres que declara Tecnomarket-kafka-admin (dueño de los tópicos).
+  kafka:
+    topics:
+      pedidos: tecnomarket.pedidos.eventos         # lo produce pedidos. Key: pedidoId
+      inventario: tecnomarket.inventario.eventos   # lo produce productos. Key: producto
+    consumer-groups:
+      # Grupo PROPIO de mensajería: recibe todos los eventos, independiente de "pedidos-estado".
+      analitica: mensajeria-analitica
+    dlt:
+      sufijo: .DLT
+    reintentos:
+      # Errores técnicos: reintentos antes de enviar el mensaje al DLT
+      maximo: 2
+      espera-ms: 1000
+    analitica:
+      # Si el stock que informa productos queda en este valor o menos, se genera una alerta.
+      umbral-stock-bajo: 5

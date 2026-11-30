@@ -1,6 +1,6 @@
 # TecnoMarket · Microservicio de mensajería
 
-Microservicio de mensajería de **TecnoMarket**, una tienda en línea de productos tecnológicos construida con arquitectura de microservicios en AWS. Tiene dos responsabilidades: **consumir los eventos de pedidos** para generar el ticket y la notificación, y **administrar la topología de RabbitMQ** (colas, exchanges y bindings) mediante una API REST protegida.
+Microservicio de mensajería de **TecnoMarket**, una tienda en línea de productos tecnológicos construida con arquitectura de microservicios en AWS. Tiene tres responsabilidades: **consumir los eventos de pedidos** de RabbitMQ para generar el ticket y la notificación, **administrar la topología de RabbitMQ** (colas, exchanges y bindings) mediante una API REST protegida, y calcular **analítica de ventas en tiempo real** con los eventos de Kafka.
 
 Proyecto académico · Desarrollo Cloud Native I (Duoc UC).
 
@@ -12,12 +12,14 @@ Proyecto académico · Desarrollo Cloud Native I (Duoc UC).
 | Productos y stock | [Tecnomarket-productos](https://github.com/ClaudioCastiDev/Tecnomarket-productos) |
 | **Mensajería y administración de RabbitMQ** (este repositorio) | [Tecnomarket-mensajeria](https://github.com/ClaudioCastiDev/Tecnomarket-mensajeria) |
 | Frontend (Angular) | [Tecnomarket-frontend](https://github.com/ClaudioCastiDev/Tecnomarket-frontend) |
+| Clúster Kafka y administración de tópicos | [Tecnomarket-kafka-admin](https://github.com/ClaudioCastiDev/Tecnomarket-kafka-admin) |
 
 ## Qué hace este servicio
 
 1. **Consumidor de `q.ticket`:** genera el ticket de un pedido.
 2. **Consumidor de `q.notificaciones`:** genera la notificación a partir de los eventos de pedidos y productos.
 3. **API de administración de RabbitMQ:** crea y elimina colas, exchanges y bindings. Solo accesible para el grupo `admin`.
+4. **Analítica con Kafka:** consume los tópicos de pedidos e inventario con su propio consumer group y expone el resumen en `GET /api/analitica`.
 
 No requiere base de datos propia.
 
@@ -55,9 +57,35 @@ Los nombres de exchanges, colas, DLQ y routing keys se definen solo en el bloque
 
 ## Consumidores
 
-Los consumidores usan `@RabbitListener` con **confirmación manual (ACK manual)** y `prefetch` 1. Los mensajes que no se pueden procesar terminan en la DLQ de su cola y quedan registrados en los logs.
+Los consumidores usan `@RabbitListener` con **confirmación manual (ACK manual)** y `prefetch` 10. Los mensajes que no se pueden procesar terminan en la DLQ de su cola y quedan registrados en los logs.
 
 La política detallada de confirmación y reintentos (errores de negocio vs. técnicos, idempotencia y descuento atómico) está documentada en el repositorio de [productos](https://github.com/ClaudioCastiDev/Tecnomarket-productos).
+
+## Analítica con Kafka
+
+```mermaid
+flowchart LR
+    PED["Pedidos"] -- "PedidoEvento (key pedidoId)" --> TP["tecnomarket.pedidos.eventos"]
+    PROD["Productos"] -- "InventarioEvento (key producto)" --> TI["tecnomarket.inventario.eventos"]
+    TI -- "grupo pedidos-estado" --> PED
+    TP -- "grupo mensajeria-analitica" --> AN["Mensajería: AnaliticaService"]
+    TI -- "grupo mensajeria-analitica" --> AN
+    AN --> API["GET /api/analitica"]
+    TP -. "evento inválido" .-> DLT["*.DLT"]
+    TI -. "evento inválido" .-> DLT
+```
+
+- **Consumer group propio (`mensajeria-analitica`):** pedidos lee el tópico de inventario con el grupo `pedidos-estado`; mensajería lo lee con otro grupo, así que recibe todos los eventos con sus propios offsets, sin quitárselos a pedidos. Es la diferencia con una cola de RabbitMQ, donde cada mensaje lo recibe un solo consumidor.
+- **Paralelismo:** `concurrency: 3` en cada tópico, un consumidor por partición. Los contadores usan `AtomicLong` y `ConcurrentHashMap` porque varios hilos los actualizan a la vez.
+- **Lo que calcula:** pedidos creados, confirmados y rechazados; unidades vendidas y stock restante por producto; rechazos por motivo (`STOCK_INSUFICIENTE`, `PRODUCTO_NO_ENCONTRADO`, `PRODUCTO_AMBIGUO`).
+- **Reacción en tiempo real:** si el stock restante de un producto queda en el umbral (`tecnomarket.kafka.analitica.umbral-stock-bajo`, 5 por defecto) o menos, se registra una **alerta de stock bajo** en el log y el producto aparece en `productosConStockBajo`.
+- **Duplicados:** Kafka entrega "al menos una vez". Cada evento trae un `eventoId` único, y uno ya procesado se descarta sin volver a contarse.
+- **Errores:** el mensaje se recibe como texto y se convierte en el listener. Un JSON malformado o sin datos obligatorios va directo a `<tópico>.DLT` (misma partición, sin reintentos); un error técnico se reintenta 2 veces con 1 s de espera y luego va al DLT.
+- **Configuración:** tópicos, grupo, DLT, reintentos y umbral se definen solo en el bloque `tecnomarket.kafka` del `application.yml` y se leen con `TecnomarketKafkaProperties`. Los tópicos los crea [Tecnomarket-kafka-admin](https://github.com/ClaudioCastiDev/Tecnomarket-kafka-admin); este servicio no publica eventos.
+
+| Método | Ruta | Respuestas |
+| --- | --- | --- |
+| `GET` | `/api/analitica` | 200 resumen, 401 sin token, 403 sin grupo `admin` |
 
 ## API de administración
 
@@ -83,13 +111,13 @@ Todas las rutas `/api/**` de este servicio requieren pertenecer al grupo **`admi
 
 ## Stack
 
-Java 17 · Spring Boot 4.1 · Spring Security (OAuth 2.0 Resource Server) · Spring AMQP · Maven
+Java 17 · Spring Boot 4.1 · Spring Security (OAuth 2.0 Resource Server) · Spring AMQP · Spring Kafka · Maven
 
 ## Ejecución local
 
-Requisitos: Java 17, un broker RabbitMQ y un user pool de Amazon Cognito para validar los tokens.
+Requisitos: Java 17, un broker RabbitMQ, el clúster Kafka de [Tecnomarket-kafka-admin](https://github.com/ClaudioCastiDev/Tecnomarket-kafka-admin) y un user pool de Amazon Cognito para validar los tokens.
 
-Las credenciales de RabbitMQ se leen de variables de entorno (ver `src/main/resources/application.yml`).
+Las credenciales de RabbitMQ y la dirección de Kafka (`KAFKA_BOOTSTRAP_SERVERS`, por defecto `localhost:9092,localhost:9093,localhost:9094`) se leen de variables de entorno (ver `src/main/resources/application.yml`).
 
 ```bash
 ./mvnw spring-boot:run
@@ -101,9 +129,7 @@ Las credenciales de RabbitMQ se leen de variables de entorno (ver `src/main/reso
 ./mvnw test
 ```
 
-39 pruebas con JUnit 5 y Mockito. Cubren la lógica de `RabbitAdminService`, la validación de entradas, las reglas de seguridad y el comportamiento de los consumidores.
-
-Resultado conjunto de los cuatro repositorios: 98 pruebas automatizadas, 0 fallos.
+55 pruebas con JUnit 5 y Mockito. Cubren la lógica de `RabbitAdminService`, la validación de entradas, las reglas de seguridad, el comportamiento de los consumidores de RabbitMQ y los consumidores y contadores de analítica Kafka. Las pruebas no necesitan un Kafka real: los listeners no se inician (`src/test/resources/application.properties`).
 
 Pruebas funcionales verificadas sobre el sistema desplegado:
 
@@ -130,8 +156,9 @@ Pruebas funcionales verificadas sobre el sistema desplegado:
 | Las colas son clásicas y residen en un solo nodo del clúster. | Migrar a *quorum queues*, replicadas entre nodos. |
 | El ticket se genera aunque el descuento de stock falle. | Patrón Saga con evento de compensación. |
 | Credenciales en archivos de entorno de la instancia. | AWS Secrets Manager o Parameter Store. |
+| La analítica vive en memoria: al reiniciar el servicio los contadores parten en 0. | Guardarla en una base de datos, o leer el tópico desde el inicio en cada arranque. |
 
 ## Autores
 
-Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastillo-)
+Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastilloh)
 Santiago Lopez
