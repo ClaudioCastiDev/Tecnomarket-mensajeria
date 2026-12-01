@@ -76,7 +76,7 @@ flowchart LR
 ```
 
 - **Consumer group propio (`mensajeria-analitica`):** pedidos lee el tópico de inventario con el grupo `pedidos-estado`; mensajería lo lee con otro grupo, así que recibe todos los eventos con sus propios offsets, sin quitárselos a pedidos. Es la diferencia con una cola de RabbitMQ, donde cada mensaje lo recibe un solo consumidor.
-- **Paralelismo:** `concurrency: 3` en cada tópico, un consumidor por partición. Los contadores usan `AtomicLong` y `ConcurrentHashMap` porque varios hilos los actualizan a la vez.
+- **Paralelismo:** `concurrency: 3` en cada tópico, un consumidor por partición (6 en total). Los contadores usan `AtomicLong` y `ConcurrentHashMap` porque varios hilos los actualizan a la vez.
 - **Lo que calcula:** pedidos creados, confirmados y rechazados; unidades vendidas y stock restante por producto; rechazos por motivo (`STOCK_INSUFICIENTE`, `PRODUCTO_NO_ENCONTRADO`, `PRODUCTO_AMBIGUO`).
 - **Reacción en tiempo real:** si el stock restante de un producto queda en el umbral (`tecnomarket.kafka.analitica.umbral-stock-bajo`, 5 por defecto) o menos, se registra una **alerta de stock bajo** en el log y el producto aparece en `productosConStockBajo`.
 - **Duplicados:** Kafka entrega "al menos una vez". Cada evento trae un `eventoId` único, y uno ya procesado se descarta sin volver a contarse.
@@ -109,6 +109,8 @@ Todas las rutas `/api/**` de este servicio requieren pertenecer al grupo **`admi
 - Sin token, o con token alterado o vencido → **401**.
 - Usuario autenticado sin el grupo `admin` → **403**.
 
+En API Gateway, las 8 rutas de este servicio (las 7 del administrador de RabbitMQ y `/api/analitica`) tienen el autorizador JWT de Cognito: una llamada sin token se rechaza en el gateway, antes de llegar al servicio.
+
 ## Stack
 
 Java 17 · Spring Boot 4.1 · Spring Security (OAuth 2.0 Resource Server) · Spring AMQP · Spring Kafka · Maven
@@ -131,6 +133,8 @@ Las credenciales de RabbitMQ y la dirección de Kafka (`KAFKA_BOOTSTRAP_SERVERS`
 
 55 pruebas con JUnit 5 y Mockito. Cubren la lógica de `RabbitAdminService`, la validación de entradas, las reglas de seguridad, el comportamiento de los consumidores de RabbitMQ y los consumidores y contadores de analítica Kafka. Las pruebas no necesitan un Kafka real: los listeners no se inician (`src/test/resources/application.properties`).
 
+Resultado conjunto de los cinco repositorios: 195 pruebas automatizadas, 0 fallos.
+
 Pruebas funcionales verificadas sobre el sistema desplegado:
 
 | Prueba | Resultado |
@@ -138,13 +142,20 @@ Pruebas funcionales verificadas sobre el sistema desplegado:
 | Crear una cola desde el administrador | 201 |
 | Eliminar una cola de la topología base | 409 |
 | Usuario sin grupo `admin` usa el administrador | 403 |
-| Llamada sin token | 401 |
+| Llamada sin token al gateway (`/api/queues/...`, `/api/analitica`) | 401 (rechazada por API Gateway) |
+| Analítica después de pedidos confirmados y rechazados | 200, contadores actualizados en tiempo real |
 
 ## Despliegue
 
-- Se ejecuta en una instancia **Amazon EC2** como servicio de `systemd` (reinicio automático), junto a los servicios de pedidos y productos.
-- RabbitMQ funciona como **clúster de dos nodos** (`rabbit1` y `rabbit2`) con Docker Compose en la misma instancia. El puerto AMQP (5672) no se expone a internet.
-- Las rutas de administración se publican en **AWS API Gateway** (HTTP API) mediante 7 rutas hacia este servicio.
+| Componente | Dónde corre |
+| --- | --- |
+| Pedidos (8081), productos (8082), mensajería (8083) y administración de Kafka (8084) | Instancia **Amazon EC2** (t3.large), como servicios de `systemd` con reinicio automático |
+| Bases de datos de pedidos y productos | **Amazon RDS (MySQL)** |
+| RabbitMQ (2 nodos en clúster: `rabbit1` y `rabbit2`) | **Docker Compose** en la misma EC2; el puerto AMQP (5672) no se expone a internet |
+| Kafka (3 ZooKeeper + 3 brokers) y Kafka UI | **Docker Compose** en la misma EC2; puertos publicados solo en `127.0.0.1` (Kafka UI se abre con túnel SSH) |
+| API Manager | **AWS API Gateway** (HTTP API, stage `test`): 17 rutas, todas con el autorizador JWT de Cognito, y CORS limitado a los orígenes del frontend |
+| Frontend | **AWS Amplify Hosting** |
+| Identidad (IDaaS) | **Amazon Cognito** |
 
 > El proyecto corre en AWS Academy Learner Lab, entorno que detiene los recursos al finalizar cada sesión, por lo que no hay una URL pública permanente. El clúster de RabbitMQ tarda alrededor de un minuto en estar disponible tras un reinicio.
 
@@ -152,13 +163,13 @@ Pruebas funcionales verificadas sobre el sistema desplegado:
 
 | Limitación | Mejora propuesta |
 | --- | --- |
-| El autorizador JWT del API Gateway no estaba asociado a las 7 rutas del administrador; la respuesta 401 sin token provenía del propio servicio, no del gateway. La seguridad se mantiene porque el servicio valida el token. | Asociar el autorizador a esas rutas, volver a implementar la etapa y verificar que el gateway responda `Unauthorized`. |
 | Las colas son clásicas y residen en un solo nodo del clúster. | Migrar a *quorum queues*, replicadas entre nodos. |
 | El ticket se genera aunque el descuento de stock falle. | Patrón Saga con evento de compensación. |
-| Credenciales en archivos de entorno de la instancia. | AWS Secrets Manager o Parameter Store. |
 | La analítica vive en memoria: al reiniciar el servicio los contadores parten en 0. | Guardarla en una base de datos, o leer el tópico desde el inicio en cada arranque. |
+| Los puertos de los servicios están abiertos en el Security Group para que API Gateway llegue a la EC2 (cada servicio igual valida el JWT). | VPC Link de API Gateway hacia un balanceador privado, sin puertos públicos. |
+| Credenciales en archivos de entorno de la instancia. | AWS Secrets Manager o Parameter Store. |
 
 ## Autores
 
-Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastilloh)
+Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastillo-)
 Santiago Lopez
