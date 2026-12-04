@@ -171,4 +171,4 @@ Pruebas funcionales verificadas sobre el sistema desplegado:
 
 ## Autor
 
-Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastillo-)
+Claudio Castillo · [GitHub](https://github.com/ClaudioCastiDev) · [LinkedIn](https://www.linkedin.com/in/claudiocastilloh)
